@@ -59,25 +59,36 @@ object TlvParser {
             if (offset >= data.size) break
 
             // Length parsing
-            var length = data[offset].toInt() and 0xFF
+            val firstLenByte = data[offset].toInt() and 0xFF
             offset++
-            if ((length and 0x80) != 0) {
-                val numBytes = length and 0x7F
-                length = 0
+            val length: Int
+            if ((firstLenByte and 0x80) == 0) {
+                length = firstLenByte
+            } else {
+                val numBytes = firstLenByte and 0x7F
+                if (numBytes == 0 || numBytes > 4) {
+                    // Indefinite or oversized length not supported in EMV BER-TLV
+                    break
+                }
+                var parsedLength = 0L
+                var truncated = false
                 for (i in 0 until numBytes) {
-                    if (offset >= data.size) break
-                    length = (length shl 8) or (data[offset].toInt() and 0xFF)
+                    if (offset >= data.size) {
+                        truncated = true
+                        break
+                    }
+                    parsedLength = (parsedLength shl 8) or (data[offset].toInt() and 0xFF).toLong()
                     offset++
                 }
+                if (truncated || parsedLength > Int.MAX_VALUE) break
+                length = parsedLength.toInt()
             }
 
-            if (offset + length > data.size) {
-                // Malformed or truncated length
-                length = data.size - offset
-            }
+            val remaining = data.size - offset
+            val safeLength = if (length > remaining) remaining else length
 
-            val valueBytes = data.copyOfRange(offset, offset + length)
-            offset += length
+            val valueBytes = data.copyOfRange(offset, offset + safeLength)
+            offset += safeLength
 
             val children = if (isConstructed) {
                 parse(valueBytes)
@@ -85,8 +96,58 @@ object TlvParser {
                 emptyList()
             }
 
-            result.add(TlvNode(tagHex, length, valueBytes, children))
+            result.add(TlvNode(tagHex, safeLength, valueBytes, children))
         }
         return result
+    }
+
+    /**
+     * Parses an EMV Data Object List (DOL), such as PDOL (9F38) or CDOL1 (8C),
+     * into an ordered list of (tagHex, expectedLength) entries.
+     */
+    fun parseDol(dolBytes: ByteArray): List<Pair<String, Int>> {
+        val entries = mutableListOf<Pair<String, Int>>()
+        var offset = 0
+        while (offset < dolBytes.size) {
+            val tagStart = offset
+            val b = dolBytes[offset].toInt() and 0xFF
+            if (b == 0x00 || b == 0xFF) {
+                offset++
+                continue
+            }
+            offset++
+            if ((b and 0x1F) == 0x1F) {
+                while (offset < dolBytes.size && (dolBytes[offset].toInt() and 0x80) != 0) {
+                    offset++
+                }
+                if (offset < dolBytes.size) offset++
+            }
+            val tagHex = HexUtil.toHex(dolBytes.copyOfRange(tagStart, offset))
+            if (offset >= dolBytes.size) break
+
+            val firstLenByte = dolBytes[offset].toInt() and 0xFF
+            offset++
+            val length: Int
+            if ((firstLenByte and 0x80) == 0) {
+                length = firstLenByte
+            } else {
+                val numBytes = firstLenByte and 0x7F
+                if (numBytes == 0 || numBytes > 4) break
+                var parsedLength = 0L
+                var truncated = false
+                for (i in 0 until numBytes) {
+                    if (offset >= dolBytes.size) {
+                        truncated = true
+                        break
+                    }
+                    parsedLength = (parsedLength shl 8) or (dolBytes[offset].toInt() and 0xFF).toLong()
+                    offset++
+                }
+                if (truncated || parsedLength > Int.MAX_VALUE) break
+                length = parsedLength.toInt()
+            }
+            entries.add(tagHex to length)
+        }
+        return entries
     }
 }

@@ -1,12 +1,13 @@
 package com.sergitorralba.nfcemulator.presentation.ui
 
-import androidx.compose.foundation.background
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -31,12 +32,18 @@ import com.sergitorralba.nfcemulator.presentation.PosUiState
 @Composable
 fun PosEmulatorApp(
     uiState: PosUiState,
+    selectedScheme: TargetCardScheme,
     apduLogs: List<ApduLogEntry>,
+    onSelectScheme: (TargetCardScheme) -> Unit,
     onSelectScenario: (PosScenario) -> Unit,
     onRestartScenario: () -> Unit,
     onCancelToMenu: () -> Unit
 ) {
     var showLogsModal by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = uiState !is PosUiState.ScenarioSelection) {
+        onCancelToMenu()
+    }
 
     Scaffold(
         topBar = {
@@ -66,6 +73,8 @@ fun PosEmulatorApp(
                     ScenarioSelectionScreen(
                         isNfcAvailable = uiState.isNfcAvailable,
                         isNfcEnabled = uiState.isNfcEnabled,
+                        selectedScheme = selectedScheme,
+                        onSelectScheme = onSelectScheme,
                         onSelectScenario = onSelectScenario
                     )
                 }
@@ -79,7 +88,8 @@ fun PosEmulatorApp(
                 is PosUiState.Processing -> {
                     ProcessingScreen(
                         scenario = uiState.scenario,
-                        progressMessage = uiState.progressMessage
+                        progressMessage = uiState.progressMessage,
+                        onCancel = onCancelToMenu
                     )
                 }
                 is PosUiState.Completed -> {
@@ -106,9 +116,10 @@ fun PosEmulatorApp(
 fun ScenarioSelectionScreen(
     isNfcAvailable: Boolean,
     isNfcEnabled: Boolean,
+    selectedScheme: TargetCardScheme,
+    onSelectScheme: (TargetCardScheme) -> Unit,
     onSelectScenario: (PosScenario) -> Unit
 ) {
-    var selectedScheme by remember { mutableStateOf(TargetCardScheme.AUTO_PPSE) }
 
     Column(
         modifier = Modifier
@@ -177,7 +188,7 @@ fun ScenarioSelectionScreen(
             TargetCardScheme.entries.forEach { scheme ->
                 FilterChip(
                     selected = selectedScheme == scheme,
-                    onClick = { selectedScheme = scheme },
+                    onClick = { onSelectScheme(scheme) },
                     label = { Text(scheme.title, fontSize = 13.sp, maxLines = 1) }
                 )
             }
@@ -189,7 +200,7 @@ fun ScenarioSelectionScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxSize()
         ) {
-            items(ScenarioType.entries.toTypedArray()) { scenarioType ->
+            items(ScenarioType.entries) { scenarioType ->
                 ScenarioCard(
                     scenario = PosScenario(type = scenarioType, scheme = selectedScheme),
                     onClick = { onSelectScenario(PosScenario(type = scenarioType, scheme = selectedScheme)) }
@@ -256,6 +267,7 @@ fun WaitingForTapScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
@@ -328,7 +340,8 @@ fun WaitingForTapScreen(
 @Composable
 fun ProcessingScreen(
     scenario: PosScenario,
-    progressMessage: String
+    progressMessage: String,
+    onCancel: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -350,6 +363,12 @@ fun ProcessingScreen(
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        Spacer(modifier = Modifier.height(32.dp))
+        OutlinedButton(onClick = onCancel) {
+            Icon(Icons.Default.Close, contentDescription = null)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Cancel")
+        }
     }
 }
 
@@ -364,6 +383,7 @@ fun CompletedScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
@@ -547,6 +567,7 @@ fun ApduLogItem(log: ApduLogEntry) {
                 text = log.description,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 13.sp,
+                color = Color(0xFF1A1C1E),
                 modifier = Modifier.padding(vertical = 2.dp)
             )
             if (log.rawBytes.isNotEmpty()) {

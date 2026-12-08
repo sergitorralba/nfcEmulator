@@ -7,6 +7,8 @@ import com.sergitorralba.nfcemulator.data.nfc.TerminalEvent
 import com.sergitorralba.nfcemulator.domain.model.ApduLogEntry
 import com.sergitorralba.nfcemulator.domain.model.PosScenario
 import com.sergitorralba.nfcemulator.domain.model.ScenarioResult
+import com.sergitorralba.nfcemulator.domain.model.TargetCardScheme
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,29 +23,49 @@ sealed interface PosUiState {
     data class Processing(val scenario: PosScenario, val progressMessage: String) : PosUiState
     data class Completed(
         val scenario: PosScenario,
-        val result: ScenarioResult,
-        val logs: List<ApduLogEntry>
+        val result: ScenarioResult
     ) : PosUiState
 }
 
 class PosViewModel : ViewModel() {
 
     private var terminalManager: NfcTerminalManager? = null
+    private var eventsCollectorJob: Job? = null
 
     private val _uiState = MutableStateFlow<PosUiState>(PosUiState.ScenarioSelection())
     val uiState: StateFlow<PosUiState> = _uiState.asStateFlow()
+
+    private val _selectedScheme = MutableStateFlow(TargetCardScheme.AUTO_PPSE)
+    val selectedScheme: StateFlow<TargetCardScheme> = _selectedScheme.asStateFlow()
 
     private val _apduLogs = MutableStateFlow<List<ApduLogEntry>>(emptyList())
     val apduLogs: StateFlow<List<ApduLogEntry>> = _apduLogs.asStateFlow()
 
     fun bindTerminalManager(manager: NfcTerminalManager) {
+        eventsCollectorJob?.cancel()
         this.terminalManager = manager
-        manager.checkNfcAvailability()
-        viewModelScope.launch {
+        eventsCollectorJob = viewModelScope.launch {
             manager.events.collect { event ->
                 handleTerminalEvent(event)
             }
         }
+        manager.checkNfcAvailability()
+    }
+
+    fun unbindTerminalManager(manager: NfcTerminalManager) {
+        if (this.terminalManager === manager) {
+            eventsCollectorJob?.cancel()
+            eventsCollectorJob = null
+            this.terminalManager = null
+            val current = _uiState.value
+            if (current is PosUiState.Processing) {
+                _uiState.value = PosUiState.WaitingForTap(current.scenario)
+            }
+        }
+    }
+
+    fun selectScheme(scheme: TargetCardScheme) {
+        _selectedScheme.value = scheme
     }
 
     fun selectScenario(scenario: PosScenario) {
@@ -62,12 +84,12 @@ class PosViewModel : ViewModel() {
 
         _apduLogs.value = emptyList()
         _uiState.value = PosUiState.WaitingForTap(currentScenario)
-        terminalManager?.stopReaderMode()
+        terminalManager?.stopReaderMode(cancelInFlight = true)
         terminalManager?.startReaderMode(currentScenario)
     }
 
     fun cancelAndReturnToMenu() {
-        terminalManager?.stopReaderMode()
+        terminalManager?.stopReaderMode(cancelInFlight = true)
         _uiState.value = PosUiState.ScenarioSelection()
         terminalManager?.checkNfcAvailability()
     }
@@ -104,8 +126,7 @@ class PosViewModel : ViewModel() {
                     terminalManager?.stopReaderMode()
                     _uiState.value = PosUiState.Completed(
                         scenario = currentScenario,
-                        result = event.result,
-                        logs = _apduLogs.value
+                        result = event.result
                     )
                 }
             }
@@ -129,6 +150,8 @@ class PosViewModel : ViewModel() {
 
     override fun onCleared() {
         super.onCleared()
+        eventsCollectorJob?.cancel()
         terminalManager?.onDestroy()
+        terminalManager = null
     }
 }

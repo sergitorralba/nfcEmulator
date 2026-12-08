@@ -1,5 +1,7 @@
 package com.sergitorralba.nfcemulator.domain.model
 
+import com.sergitorralba.nfcemulator.domain.emv.HexUtil
+
 enum class ApduDirection {
     COMMAND, RESPONSE
 }
@@ -12,7 +14,7 @@ data class ApduLogEntry(
     val statusWord: String? = null
 ) {
     val hexString: String
-        get() = rawBytes.joinToString(" ") { "%02X".format(it) }
+        get() = HexUtil.toFormattedHex(rawBytes)
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -21,7 +23,8 @@ data class ApduLogEntry(
         return timestamp == other.timestamp &&
                 direction == other.direction &&
                 description == other.description &&
-                rawBytes.contentEquals(other.rawBytes)
+                rawBytes.contentEquals(other.rawBytes) &&
+                statusWord == other.statusWord
     }
 
     override fun hashCode(): Int {
@@ -29,6 +32,7 @@ data class ApduLogEntry(
         result = 31 * result + direction.hashCode()
         result = 31 * result + description.hashCode()
         result = 31 * result + rawBytes.contentHashCode()
+        result = 31 * result + (statusWord?.hashCode() ?: 0)
         return result
     }
 }

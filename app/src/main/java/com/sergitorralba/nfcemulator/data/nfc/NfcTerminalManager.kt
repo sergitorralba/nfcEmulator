@@ -10,15 +10,19 @@ import com.sergitorralba.nfcemulator.domain.model.ApduLogEntry
 import com.sergitorralba.nfcemulator.domain.model.PosScenario
 import com.sergitorralba.nfcemulator.domain.model.ScenarioResult
 import com.sergitorralba.nfcemulator.domain.scenario.ScenarioExecutor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface TerminalEvent {
     data class Processing(val progressText: String) : TerminalEvent
@@ -50,6 +54,16 @@ class NfcTerminalManager(private val activity: Activity) : NfcAdapter.ReaderCall
     @Volatile
     private var isReaderActive = false
 
+    @Volatile
+    private var activeJob: Job? = null
+
+    @Volatile
+    private var activeIsoDep: IsoDep? = null
+
+    private val sessionId = AtomicLong(0L)
+    private val activeJobSession = AtomicLong(-1L)
+    private val isProcessingTag = AtomicBoolean(false)
+
     fun checkNfcAvailability(): Boolean {
         val adapter = nfcAdapter
         val isAvailable = adapter != null
@@ -59,6 +73,7 @@ class NfcTerminalManager(private val activity: Activity) : NfcAdapter.ReaderCall
     }
 
     fun startReaderMode(scenario: PosScenario) {
+        sessionId.incrementAndGet()
         activeScenario = scenario
         val adapter = nfcAdapter ?: run {
             _events.tryEmit(
@@ -83,9 +98,10 @@ class NfcTerminalManager(private val activity: Activity) : NfcAdapter.ReaderCall
             return
         }
 
+        isReaderActive = true
         activity.runOnUiThread {
             try {
-                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                if (!isReaderActive || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                 val options = Bundle().apply {
                     putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 250)
                 }
@@ -95,16 +111,28 @@ class NfcTerminalManager(private val activity: Activity) : NfcAdapter.ReaderCall
                         NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS
 
                 adapter.enableReaderMode(activity, this, flags, options)
-                isReaderActive = true
                 Log.d(tag, "NFC Reader Mode enabled successfully")
             } catch (e: Exception) {
+                isReaderActive = false
                 Log.e(tag, "Error enabling NFC reader mode", e)
                 _events.tryEmit(TerminalEvent.Completed(ScenarioResult.Error("Failed to enable NFC reader: ${e.message}", e)))
             }
         }
     }
 
-    fun stopReaderMode() {
+    fun stopReaderMode(cancelInFlight: Boolean = false) {
+        if (cancelInFlight) {
+            sessionId.incrementAndGet()
+            activeJob?.cancel()
+            activeJob = null
+            activeJobSession.set(-1L)
+            try {
+                activeIsoDep?.close()
+            } catch (ignored: Exception) {}
+            activeIsoDep = null
+            isProcessingTag.set(false)
+        }
+        activeScenario = null
         if (!isReaderActive) return
         isReaderActive = false
 
@@ -114,6 +142,7 @@ class NfcTerminalManager(private val activity: Activity) : NfcAdapter.ReaderCall
 
         activity.runOnUiThread {
             try {
+                if (isReaderActive || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                 nfcAdapter?.disableReaderMode(activity)
                 Log.d(tag, "NFC Reader Mode disabled safely")
             } catch (e: Exception) {
@@ -126,6 +155,14 @@ class NfcTerminalManager(private val activity: Activity) : NfcAdapter.ReaderCall
         val scenario = activeScenario ?: return
         if (tagObj == null) return
 
+        // Prevent concurrent/duplicate tag processing from RF bounce or mid-stall re-triggers
+        if (!isProcessingTag.compareAndSet(false, true)) {
+            Log.d(tag, "Ignoring duplicate onTagDiscovered while a transaction is already in progress")
+            return
+        }
+
+        val currentSession = sessionId.get()
+
         val isoDep = try {
             IsoDep.get(tagObj)
         } catch (e: Exception) {
@@ -134,41 +171,64 @@ class NfcTerminalManager(private val activity: Activity) : NfcAdapter.ReaderCall
         }
 
         if (isoDep == null) {
+            isProcessingTag.set(false)
             scope.launch {
-                _events.emit(TerminalEvent.Completed(ScenarioResult.Error("Discovered tag does not support ISO-DEP (ISO 14443-4)")))
+                if (sessionId.get() == currentSession) {
+                    _events.emit(TerminalEvent.Completed(ScenarioResult.Error("Discovered tag does not support ISO-DEP (ISO 14443-4)")))
+                }
             }
             return
         }
 
-        scope.launch {
-            _events.emit(TerminalEvent.Processing("Card discovered. Connecting..."))
+        activeJobSession.set(currentSession)
+        activeIsoDep = isoDep
+        activeJob = scope.launch {
             try {
+                if (sessionId.get() != currentSession) return@launch
+                _events.emit(TerminalEvent.Processing("Card discovered. Connecting..."))
                 isoDep.connect()
                 isoDep.timeout = 5000 // 5 seconds
 
                 val executor = ScenarioExecutor { logEntry ->
-                    _events.tryEmit(TerminalEvent.LogReceived(logEntry))
+                    if (sessionId.get() == currentSession) {
+                        _events.tryEmit(TerminalEvent.LogReceived(logEntry))
+                    }
                 }
 
+                if (sessionId.get() != currentSession) return@launch
                 _events.emit(TerminalEvent.Processing("Executing scenario: ${scenario.type.title}"))
                 val result = executor.execute(isoDep, scenario)
-                _events.emit(TerminalEvent.Completed(result))
+                if (sessionId.get() == currentSession) {
+                    _events.emit(TerminalEvent.Completed(result))
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: IOException) {
                 Log.w(tag, "I/O error during transceive", e)
-                _events.emit(TerminalEvent.Completed(ScenarioResult.Error("NFC link dropped: ${e.localizedMessage ?: "Tag lost"}", e)))
+                if (sessionId.get() == currentSession) {
+                    _events.emit(TerminalEvent.Completed(ScenarioResult.Error("NFC link dropped: ${e.localizedMessage ?: "Tag lost"}", e)))
+                }
             } catch (e: Exception) {
                 Log.e(tag, "Unexpected error in onTagDiscovered", e)
-                _events.emit(TerminalEvent.Completed(ScenarioResult.Error("Execution error: ${e.localizedMessage ?: e.javaClass.simpleName}", e)))
+                if (sessionId.get() == currentSession) {
+                    _events.emit(TerminalEvent.Completed(ScenarioResult.Error("Execution error: ${e.localizedMessage ?: e.javaClass.simpleName}", e)))
+                }
             } finally {
                 try {
                     isoDep.close()
                 } catch (ignored: Exception) {}
+                if (activeIsoDep === isoDep) {
+                    activeIsoDep = null
+                }
+                if (activeJobSession.compareAndSet(currentSession, -1L)) {
+                    isProcessingTag.set(false)
+                }
             }
         }
     }
 
     fun onDestroy() {
-        stopReaderMode()
-        scope.coroutineContext.cancelChildren()
+        stopReaderMode(cancelInFlight = true)
+        scope.cancel()
     }
 }

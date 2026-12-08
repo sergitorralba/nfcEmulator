@@ -25,11 +25,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 val uiState by viewModel.uiState.collectAsState()
+                val selectedScheme by viewModel.selectedScheme.collectAsState()
                 val apduLogs by viewModel.apduLogs.collectAsState()
 
                 PosEmulatorApp(
                     uiState = uiState,
+                    selectedScheme = selectedScheme,
                     apduLogs = apduLogs,
+                    onSelectScheme = { scheme -> viewModel.selectScheme(scheme) },
                     onSelectScenario = { scenario -> viewModel.selectScenario(scenario) },
                     onRestartScenario = { viewModel.restartCurrentScenario() },
                     onCancelToMenu = { viewModel.cancelAndReturnToMenu() }
@@ -49,7 +52,11 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        nfcTerminalManager?.onDestroy()
+        nfcTerminalManager?.let { manager ->
+            viewModel.unbindTerminalManager(manager)
+            manager.onDestroy()
+        }
+        nfcTerminalManager = null
         super.onDestroy()
     }
 }
